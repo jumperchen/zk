@@ -1,0 +1,45 @@
+// Init script: ./gradlew -I zats-bundle.gradle zatsBundle [-PzktestWithoutA11y=true] -PqueueSource=<folder of src/*.java>
+// Collects in build/zats-bundle all a machine needs to run the zktest classes. Each kind takes its JVM arguments, system
+// properties, tags and forkEvery from the Gradle test task of the same name, so there is no second copy of them.
+gradle.projectsEvaluated {
+	def p = gradle.rootProject
+	if (!p.tasks.findByName('testGroupForkJVMTestOnly')) return // an included build
+	p.tasks.register('zatsBundle') {
+		def kinds = ['test', 'testGroupForkJVMTestOnly', 'testIceBlueOnly'].collect { p.tasks.getByName(it) }
+		if (!p.hasProperty('bundleNoBuild')) dependsOn(kinds*.classpath, p.tasks.testClasses)
+		doLast {
+			def out = p.file(p.findProperty('bundleDir') ?: "${p.buildDir}/zats-bundle")
+			p.delete(out)
+			def here = p.projectDir.toPath(), names = [:]
+			def place = { File f -> // a path relative to the working directory of the workers, <bundle>/zktest
+				names.computeIfAbsent(f) {
+					if (f.toPath().startsWith(here)) return here.relativize(f.toPath()).toString()
+					def name = String.format('%03d-%s', names.size(), f.name)
+					p.copy { from f; into(f.directory ? new File(out, "lib/$name") : new File(out, 'lib')); if (!f.directory) rename { name } }
+					return "../lib/$name".toString()
+				}
+			}
+			p.copy {
+				from(p.projectDir) { include 'src/main/webapp/**', 'build/classes/**', 'build/resources/**' }
+				into "$out/zktest"
+			}
+			p.copy { from(p.property('queueSource')) { include '*.java' }; into "$out/queue/src" }
+			def quote = { '"' + it.toString().replace('\\', '\\\\').replace('"', '\\"').replace('\n', '\\n') + '"' }
+			p.file("$out/kinds").mkdirs()
+			kinds.each { t ->
+				def cp = t.classpath.files.findAll { it.exists() }.collect(place)
+				// what zktest forwards from the JVM of Gradle itself belongs to this machine, a -D of the command line does not
+				def own = System.properties.keySet() - p.gradle.startParameter.systemPropertiesArgs.keySet() - ['file.encoding', 'user.language', 'user.country']
+				def args = t.allJvmArgs.findAll { !it.startsWith('-javaagent') && !(it.startsWith('-D') && it.substring(2).split('=')[0] in own) } +
+					(t.maxHeapSize ? [] : ['-Xmx512m']) + // what Gradle gives a test JVM by default
+					["-Dqueue.includeTags=${t.options.includeTags.join(',')}", "-Dqueue.excludeTags=${t.options.excludeTags.join(',')}",
+					 "-Dqueue.maxClasses=${t.forkEvery ?: 20}", '-cp', (['../queue/classes'] + cp).join(File.pathSeparator)]
+				p.file("$out/kinds/${t.name}.args").text = args.unique().collect(quote).join('\n') + '\n'
+				def candidates = [] as TreeSet
+				t.candidateClassFiles.visit { if (!it.directory && it.name.endsWith('.class')) candidates << it.path.replace('/', '.').replaceAll(/\.class$/, '') }
+				p.file("$out/kinds/${t.name}.candidates").text = candidates.join('\n') + '\n'
+			}
+			p.file("$out/kinds/order.txt").text = kinds*.name.join('\n') + '\n'
+		}
+	}
+}
