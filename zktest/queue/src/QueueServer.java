@@ -10,24 +10,30 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.Executors;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * Hands out test classes, one at a time, to the workers that ask for them, and collects their JUnit XML.
  * LIST has one "KIND CLASS" per line; a kind is a Gradle test task, with its own JVM arguments and its own folder in OUT.
+ * Two classes of one ticket, such as F102_ZK_5640_1Test and F102_ZK_5640_2Test, never run at the same time: they may share a file.
  * Usage: QUEUE_TOKEN=T java [-Dhost=127.0.0.1] [-Dlease=30] [-DmaxRun=900] [-Dattempts=2] [-DidleExit=300] [-DnoA11y=true] QueueServer PORT LIST OUT
  * Exit code: 0 every class has a result, 2 a class has none, 4 no worker asked for idleExit seconds, 5 an error in the queue itself
  * (3 with -XX:+ExitOnOutOfMemoryError). It never stays alive without answering: the workers would keep their machines.
  */
 public class QueueServer {
 	enum State { WAITING, LEASED, DONE, LOST }
+	private static final Pattern TICKET = Pattern.compile("ZK_\\d+");
 
 	static class Item {
-		final String kind, name;
+		final String kind, name, ticket;
 		State state = State.WAITING;
 		String worker;
 		long started, until;
@@ -36,6 +42,8 @@ public class QueueServer {
 		Item(String line) {
 			kind = line.substring(0, line.indexOf(' '));
 			name = line.substring(line.indexOf(' ') + 1);
+			Matcher m = TICKET.matcher(name);
+			ticket = m.find() ? m.group() : name;
 		}
 	}
 
@@ -97,8 +105,8 @@ public class QueueServer {
 			synchronized (this) {
 				lastContact = System.currentTimeMillis();
 				takeBackExpired();
-				if (path.equals("/next")) next(x, worker, waiting.getOrDefault(kind, new ArrayDeque<>()).poll(), kind);
-				else if (path.equals("/peek")) reply(x, waiting.getOrDefault(kind, new ArrayDeque<>()).isEmpty() ? leftOver(kind) : 200, "");
+				if (path.equals("/next")) next(x, worker, free(kind), kind);
+				else if (path.equals("/peek")) reply(x, free(kind) == null ? leftOver(kind) : 200, "");
 				else if (path.equals("/gone")) gone(x, worker);
 				else if (path.equals("/status")) reply(x, 200, status());
 				else {
@@ -113,9 +121,17 @@ public class QueueServer {
 		}
 	}
 
-	/** 202: nothing to hand out now, but a running class may still come back. 204: this kind is finished. */
+	/** The first waiting class of which no other class of the same ticket is running. */
+	private Item free(String kind) {
+		Set<String> running = new HashSet<>();
+		for (Item i : items.values()) if (i.state == State.LEASED) running.add(i.ticket);
+		for (Item i : waiting.getOrDefault(kind, new ArrayDeque<>())) if (!running.contains(i.ticket)) return i;
+		return null;
+	}
+
+	/** 202: nothing to hand out now, but a class waits for another one or may still come back. 204: this kind is finished. */
 	private int leftOver(String kind) {
-		return items.values().stream().anyMatch(i -> i.kind.equals(kind) && i.state == State.LEASED) ? 202 : 204;
+		return items.values().stream().anyMatch(i -> i.kind.equals(kind) && (i.state == State.LEASED || i.state == State.WAITING)) ? 202 : 204;
 	}
 
 	private void next(HttpExchange x, String worker, Item it, String kind) throws IOException {
@@ -123,6 +139,7 @@ public class QueueServer {
 			reply(x, leftOver(kind), "");
 			return;
 		}
+		waiting.get(kind).remove(it);
 		it.state = State.LEASED;
 		it.worker = worker;
 		it.attempts++;
