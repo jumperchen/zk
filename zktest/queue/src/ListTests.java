@@ -15,7 +15,7 @@ import org.junit.platform.launcher.core.LauncherDiscoveryRequestBuilder;
 import org.junit.platform.launcher.core.LauncherFactory;
 
 /**
- * Appends "KIND CLASS" to LIST for each candidate class that has a test left after the tag filters.
+ * Appends "KIND CLASS" to LIST for each candidate class that has a test left after the tag filters, and " docker" when it starts containers.
  * Usage: java [-Dqueue.includeTags=a,b] [-Dqueue.excludeTags=a,b] ListTests KIND CANDIDATES LIST
  */
 public class ListTests {
@@ -33,9 +33,16 @@ public class ListTests {
 		TestPlan plan = LauncherFactory.create().discover(request.build());
 		TreeSet<String> lines = new TreeSet<>();
 		for (TestIdentifier engine : plan.getRoots()) for (TestIdentifier id : plan.getChildren(engine))
-			if (id.getSource().orElse(null) instanceof ClassSource) lines.add(args[0] + " " + ((ClassSource) id.getSource().get()).getClassName());
+			if (id.getSource().orElse(null) instanceof ClassSource) lines.add(line(args[0], (ClassSource) id.getSource().get()));
 		Files.write(Path.of(args[2]), lines, java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.APPEND);
 		System.out.println(args[0] + ": " + selectors.size() + " candidates, " + lines.size() + " classes with tests");
 		System.exit(0);
+	}
+
+	/** DockerWebDriverTestCase, DockerFirefoxDriverTestCase and what extends them, such as TouchWebDriverTestCase. */
+	private static String line(String kind, ClassSource source) {
+		boolean docker = false;
+		for (Class<?> c = source.getJavaClass(); c != null; c = c.getSuperclass()) docker |= c.getSimpleName().startsWith("Docker");
+		return kind + " " + source.getClassName() + (docker ? " docker" : "");
 	}
 }

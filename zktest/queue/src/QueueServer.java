@@ -22,8 +22,10 @@ import java.util.regex.Pattern;
 
 /**
  * Hands out test classes, one at a time, to the workers that ask for them, and collects their JUnit XML.
- * LIST has one "KIND CLASS" per line; a kind is a Gradle test task, with its own JVM arguments and its own folder in OUT.
+ * LIST has one "KIND CLASS" or "KIND CLASS docker" per line; a kind is a Gradle test task, with its own JVM arguments and its own folder in OUT.
  * Two classes of one ticket, such as F102_ZK_5640_1Test and F102_ZK_5640_2Test, never run at the same time: they may share a file.
+ * A class that starts containers (docker) runs alone on its machine: Chrome drops what it is loading when a Docker network comes or goes
+ * (net::ERR_NETWORK_CHANGED). A machine that runs nothing takes these classes first; its other workers wait. The ID of a worker is MACHINE-NUMBER.
  * Usage: QUEUE_TOKEN=T java [-Dhost=127.0.0.1] [-Dlease=30] [-DmaxRun=900] [-Dattempts=2] [-DidleExit=300] [-DnoA11y=true] QueueServer PORT LIST OUT
  * Exit code: 0 every class has a result, 2 a class has none, 4 no worker asked for idleExit seconds, 5 an error in the queue itself
  * (3 with -XX:+ExitOnOutOfMemoryError). It never stays alive without answering: the workers would keep their machines.
@@ -34,14 +36,17 @@ public class QueueServer {
 
 	static class Item {
 		final String kind, name, ticket;
+		final boolean docker;
 		State state = State.WAITING;
 		String worker;
 		long started, until;
 		int attempts;
 		final Map<String, byte[]> files = new HashMap<>();
 		Item(String line) {
-			kind = line.substring(0, line.indexOf(' '));
-			name = line.substring(line.indexOf(' ') + 1);
+			String[] a = line.split(" ");
+			kind = a[0];
+			name = a[1];
+			docker = a.length > 2 && a[2].equals("docker");
 			Matcher m = TICKET.matcher(name);
 			ticket = m.find() ? m.group() : name;
 		}
@@ -62,7 +67,9 @@ public class QueueServer {
 	QueueServer(List<String> names, Path out) {
 		this.out = out;
 		for (String name : names) {
-			if (!name.isBlank()) items.computeIfAbsent(name.trim(), Item::new);
+			if (name.isBlank()) continue;
+			Item it = new Item(name.trim());
+			items.putIfAbsent(it.kind + " " + it.name, it);
 		}
 		for (Item it : items.values()) waiting.computeIfAbsent(it.kind, k -> new ArrayDeque<>()).add(it);
 	}
@@ -105,8 +112,8 @@ public class QueueServer {
 			synchronized (this) {
 				lastContact = System.currentTimeMillis();
 				takeBackExpired();
-				if (path.equals("/next")) next(x, worker, free(kind), kind);
-				else if (path.equals("/peek")) reply(x, free(kind) == null ? leftOver(kind) : 200, "");
+				if (path.equals("/next")) next(x, worker, free(kind, worker), kind);
+				else if (path.equals("/peek")) reply(x, free(kind, worker) == null ? leftOver(kind) : 200, "");
 				else if (path.equals("/gone")) gone(x, worker);
 				else if (path.equals("/status")) reply(x, 200, status());
 				else {
@@ -121,13 +128,25 @@ public class QueueServer {
 		}
 	}
 
-	/** The first waiting class of which no other class of the same ticket is running. */
-	private Item free(String kind) {
+	/** The first waiting class that may run now on the machine of this worker. */
+	private Item free(String kind, String worker) {
 		Set<String> running = new HashSet<>();
-		for (Item i : items.values()) if (i.state == State.LEASED) running.add(i.ticket);
-		for (Item i : waiting.getOrDefault(kind, new ArrayDeque<>())) if (!running.contains(i.ticket)) return i;
+		boolean busy = false, docker = false;
+		for (Item i : items.values()) {
+			if (i.state != State.LEASED) continue;
+			running.add(i.ticket);
+			if (machine(i.worker).equals(machine(worker))) {
+				busy = true;
+				docker |= i.docker;
+			}
+		}
+		if (docker) return null;
+		boolean dockerNow = !busy && items.values().stream().anyMatch(i -> i.docker && i.state == State.WAITING && !running.contains(i.ticket));
+		for (Item i : waiting.getOrDefault(kind, new ArrayDeque<>())) if (i.docker == dockerNow && !running.contains(i.ticket)) return i;
 		return null;
 	}
+
+	private static String machine(String worker) { return worker.replaceFirst("-\\d+$", ""); }
 
 	/** 202: nothing to hand out now, but a class waits for another one or may still come back. 204: this kind is finished. */
 	private int leftOver(String kind) {
