@@ -38,7 +38,8 @@ class JUnitXml implements TestExecutionListener {
 	@Override public void executionStarted(TestIdentifier id) { started.put(id.getUniqueId(), System.nanoTime()); }
 
 	@Override public void executionSkipped(TestIdentifier id, String reason) {
-		if (id.isTest()) add(id, 0, null, String.valueOf(reason));
+		// a repeated or parameterized test has no children yet: it counts as one skipped test, as with Gradle
+		if (id.isTest() || id.getSource().orElse(null) instanceof MethodSource) add(id, 0, null, String.valueOf(reason));
 		else for (TestIdentifier child : plan.getChildren(id)) executionSkipped(child, reason);
 	}
 

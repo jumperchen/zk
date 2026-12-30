@@ -20,7 +20,8 @@ gradle.projectsEvaluated {
 				}
 			}
 			p.copy {
-				from(p.projectDir) { include 'src/main/webapp/**', 'build/classes/**', 'build/resources/**' }
+				// the sources too: a test may read or copy a file next to itself
+				from(p.projectDir) { include 'src/main/webapp/**', 'src/test/**', 'build/classes/**', 'build/resources/**' }
 				into "$out/zktest"
 			}
 			p.copy { from(p.property('queueSource')) { include '*.java' }; into "$out/queue/src" }
