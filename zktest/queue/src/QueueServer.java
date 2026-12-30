@@ -20,7 +20,8 @@ import java.util.concurrent.Executors;
  * Hands out test classes, one at a time, to the workers that ask for them, and collects their JUnit XML.
  * LIST has one "KIND CLASS" per line; a kind is a Gradle test task, with its own JVM arguments and its own folder in OUT.
  * Usage: QUEUE_TOKEN=T java [-Dhost=127.0.0.1] [-Dlease=30] [-DmaxRun=900] [-Dattempts=2] [-DidleExit=300] [-DnoA11y=true] QueueServer PORT LIST OUT
- * Exit code: 0 every class has a result, 2 a class has none, 3 no worker asked for idleExit seconds.
+ * Exit code: 0 every class has a result, 2 a class has none, 4 no worker asked for idleExit seconds, 5 an error in the queue itself
+ * (3 with -XX:+ExitOnOutOfMemoryError). It never stays alive without answering: the workers would keep their machines.
  */
 public class QueueServer {
 	enum State { WAITING, LEASED, DONE, LOST }
@@ -59,6 +60,13 @@ public class QueueServer {
 	}
 
 	public static void main(String[] args) throws Exception {
+		Thread.setDefaultUncaughtExceptionHandler((t, e) -> {
+			try {
+				e.printStackTrace();
+			} finally {
+				Runtime.getRuntime().halt(5);
+			}
+		});
 		Path out = Files.createDirectories(Path.of(args[2]));
 		QueueServer queue = new QueueServer(Files.readAllLines(Path.of(args[1])), out);
 		if (queue.token.isEmpty()) throw new IllegalArgumentException("QUEUE_TOKEN is required");
@@ -158,6 +166,7 @@ public class QueueServer {
 		for (Map.Entry<String, byte[]> e : it.files.entrySet()) {
 			write(it, e.getKey(), new String(e.getValue(), StandardCharsets.UTF_8));
 		}
+		it.files.clear(); // on disk now; the results of a full run are over 300 MB
 		it.state = State.DONE;
 		doneBy.merge(worker, 1, Integer::sum);
 		reply(x, 200, "");
@@ -167,6 +176,7 @@ public class QueueServer {
 		long now = System.currentTimeMillis();
 		for (Item it : items.values()) {
 			if (it.state != State.LEASED || now < it.until) continue;
+			it.files.clear();
 			log("no sign of " + it.worker + ", take back " + it.name + " (attempt " + it.attempts + ")");
 			if (it.attempts < attempts) {
 				handedBack++;
@@ -191,7 +201,7 @@ public class QueueServer {
 		takeBackExpired();
 		if (items.values().stream().allMatch(i -> i.state == State.DONE || i.state == State.LOST))
 			return items.values().stream().anyMatch(i -> i.state == State.LOST) ? 2 : 0;
-		return System.currentTimeMillis() - lastContact > Long.getLong("idleExit", 300) * 1000 ? 3 : -1;
+		return System.currentTimeMillis() - lastContact > Long.getLong("idleExit", 300) * 1000 ? 4 : -1;
 	}
 
 	private String status() {

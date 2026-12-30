@@ -10,6 +10,7 @@ import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Executors;
@@ -29,7 +30,8 @@ import org.junit.platform.launcher.core.LauncherFactory;
  * Exit code: 0 nothing to do now or a limit was reached, 11 the queue cannot be reached.
  */
 public class Worker {
-	private final HttpClient http = HttpClient.newHttpClient();
+	private static final long PATIENCE = Long.getLong("queue.patience", 60) * 1000;
+	private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofMillis(PATIENCE / 3)).build();
 	private final String url, id, kind, token = System.getenv().getOrDefault("QUEUE_TOKEN", "");
 	private final Tee out = new Tee(System.out), err = new Tee(System.err);
 	private final ScheduledExecutorService beat = Executors.newSingleThreadScheduledExecutor(r -> {
@@ -62,12 +64,13 @@ public class Worker {
 			if (next.statusCode() == 202 || next.statusCode() == 204) return 0;
 			if (next.statusCode() != 200) throw new IllegalStateException("/next " + next.statusCode() + " " + next.body());
 			console.println("[" + id + "] " + kind + " " + next.body());
-			runClass(launcher, next.body());
+			if (!runClass(launcher, next.body())) return 11;
 		}
 		return 0;
 	}
 
-	private void runClass(Launcher launcher, String name) throws Exception {
+	/** Returns false when the queue does not answer. */
+	private boolean runClass(Launcher launcher, String name) throws Exception {
 		ScheduledFuture<?> beating = beat.scheduleAtFixedRate(() -> {
 			try {
 				call("/beat", Map.of("class", name), null);
@@ -89,20 +92,20 @@ public class Worker {
 				xml.failed(e); // for example the class does not exist
 			}
 			for (Map.Entry<String, String> e : xml.suites(out.text(), err.text()).entrySet())
-				call("/result", Map.of("class", name, "suite", e.getKey()), e.getValue());
-			call("/done", Map.of("class", name), null);
+				if (call("/result", Map.of("class", name, "suite", e.getKey()), e.getValue()) == null) return false;
+			return call("/done", Map.of("class", name), null) != null;
 		} finally {
 			beating.cancel(false);
 		}
 	}
 
-	/** Returns null when the queue does not answer for 30 seconds. */
+	/** Returns null when the queue does not answer for 60 seconds, also when it takes the connection and says nothing. */
 	private HttpResponse<String> call(String path, Map<String, String> args, String body) throws InterruptedException {
 		StringBuilder q = new StringBuilder(url).append(path).append("?worker=").append(enc(id)).append("&kind=").append(enc(kind));
 		args.forEach((k, v) -> q.append('&').append(k).append('=').append(enc(v)));
-		HttpRequest request = HttpRequest.newBuilder(URI.create(q.toString())).header("X-Token", token)
+		HttpRequest request = HttpRequest.newBuilder(URI.create(q.toString())).header("X-Token", token).timeout(Duration.ofMillis(PATIENCE / 3))
 				.POST(body == null ? HttpRequest.BodyPublishers.noBody() : HttpRequest.BodyPublishers.ofString(body)).build();
-		for (int i = 0; i < 30; i++) {
+		for (long end = System.currentTimeMillis() + PATIENCE; System.currentTimeMillis() < end;) {
 			try {
 				return http.send(request, HttpResponse.BodyHandlers.ofString());
 			} catch (IOException e) {
