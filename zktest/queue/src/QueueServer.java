@@ -8,6 +8,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -24,6 +25,7 @@ import java.util.regex.Pattern;
  * Hands out test classes, one at a time, to the workers that ask for them, and collects their JUnit XML.
  * LIST has one "KIND CLASS" or "KIND CLASS docker" per line; a kind is a Gradle test task, with its own JVM arguments and its own folder in OUT.
  * Two classes of one ticket, such as F102_ZK_5640_1Test and F102_ZK_5640_2Test, never run at the same time: they may share a file.
+ * So a ticket with many classes comes first: at the end its classes would run one after the other while the other workers have nothing to do.
  * A class that starts containers (docker) runs alone on its machine: Chrome drops what it is loading when a Docker network comes or goes
  * (net::ERR_NETWORK_CHANGED). A machine that runs nothing takes these classes first; its other workers wait. The ID of a worker is MACHINE-NUMBER.
  * Usage: QUEUE_TOKEN=T java [-Dhost=127.0.0.1] [-Dlease=30] [-DmaxRun=900] [-Dattempts=2] [-DidleExit=300] [-DnoA11y=true] QueueServer PORT LIST OUT
@@ -33,6 +35,7 @@ import java.util.regex.Pattern;
 public class QueueServer {
 	enum State { WAITING, LEASED, DONE, LOST }
 	private static final Pattern TICKET = Pattern.compile("ZK_\\d+");
+	private static final int BIG_TICKET = 8; // classes
 
 	static class Item {
 		final String kind, name, ticket;
@@ -71,7 +74,11 @@ public class QueueServer {
 			Item it = new Item(name.trim());
 			items.putIfAbsent(it.kind + " " + it.name, it);
 		}
-		for (Item it : items.values()) waiting.computeIfAbsent(it.kind, k -> new ArrayDeque<>()).add(it);
+		Map<String, Integer> size = new HashMap<>();
+		for (Item it : items.values()) size.merge(it.ticket, 1, Integer::sum);
+		List<Item> order = new ArrayList<>(items.values());
+		order.sort(Comparator.comparingInt(it -> size.get(it.ticket) < BIG_TICKET ? 0 : -size.get(it.ticket)));
+		for (Item it : order) waiting.computeIfAbsent(it.kind, k -> new ArrayDeque<>()).add(it);
 	}
 
 	public static void main(String[] args) throws Exception {
