@@ -5,7 +5,7 @@ gradle.projectsEvaluated {
 	def p = gradle.rootProject
 	if (!p.tasks.findByName('testGroupForkJVMTestOnly')) return // an included build
 	p.tasks.register('zatsBundle') {
-		def kinds = ['test', 'testGroupForkJVMTestOnly', 'testIceBlueOnly'].collect { p.tasks.findByName(it) }.findAll() // an older branch lacks some
+		def kinds = ['testGroupForkJVMTestOnly', 'test', 'testIceBlueOnly'].collect { p.tasks.findByName(it) }.findAll() // in the order they run: the one with long classes is not left for the end; an older branch lacks some
 		if (!p.hasProperty('bundleNoBuild')) dependsOn(kinds*.classpath, p.tasks.testClasses)
 		doLast {
 			def out = p.file(p.findProperty('bundleDir') ?: "${p.buildDir}/zats-bundle")
